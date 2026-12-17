@@ -196,7 +196,9 @@ pub fn update_task(conn: &Connection, id: i64, input: &TaskInput, now: NaiveDate
         params![id, title, due, time, date_expr, input.duty_id, done as i64, done_at, approximate as i64, en, offs, rt, custom, util::fmt_dt(now)],
     )?;
     reminders::rebuild(conn, TargetKind::Task, id, now)?;
-    sync_done_record(conn, id, now)?;
+    if done != cur.done || (done && (title!=cur.title || input.duty_id!=cur.duty_id)) {
+        sync_done_record(conn, id, now)?;
+    }
     Ok(())
 }
 

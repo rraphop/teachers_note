@@ -97,6 +97,7 @@ pub struct NoteDetail {
     pub note: NoteDto,
     pub plan: Plan,
     pub has_user_changes: bool,
+    pub review: Option<Plan>,
     pub runs: Vec<AiRunDto>,
 }
 
@@ -120,7 +121,7 @@ pub async fn get_note_detail(state: S<'_>, id: i64) -> AppResult<NoteDetail> {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(NoteDetail { note, plan, has_user_changes, runs })
+        Ok(NoteDetail { note, plan, review:notes::review(c,id)?, has_user_changes, runs })
     })
 }
 
@@ -197,7 +198,7 @@ pub async fn set_note_track(state: S<'_>, id: i64, track: Option<String>) -> App
 #[tauri::command]
 pub async fn reclassify_note(state: S<'_>, id: i64) -> AppResult<()> {
     app::require_model(&state)?;
-    state.db.with(|c| notes::set_status(c, id, "pending", Some("AI 분류를 기다리고 있습니다."), util::now()))?;
+    state.db.with(|c| notes::set_status(c, id, "pending", Some(app::WAITING), util::now()))?;
     (state.emit)("note-updated", json!({ "id": id }));
     state.enqueue(id, true);
     Ok(())
@@ -210,7 +211,7 @@ pub async fn reclassify_unclassified(state: S<'_>) -> AppResult<usize> {
         let mut st = c.prepare("SELECT id FROM notes WHERE status IN ('pending','failed') ORDER BY created_at")?;
         let ids = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
         for id in &ids {
-            notes::set_status(c, *id, "pending", Some("AI 분류를 기다리고 있습니다."), util::now())?;
+            notes::set_status(c, *id, "pending", Some(app::WAITING), util::now())?;
         }
         Ok(ids)
     })?;
@@ -233,9 +234,13 @@ pub async fn suggest_plan(state: S<'_>, id: i64) -> AppResult<Plan> {
 }
 
 #[tauri::command]
-pub async fn save_plan(state: S<'_>, id: i64, plan: Plan) -> AppResult<NoteDto> {
+pub async fn save_plan(state: S<'_>, id: i64, plan: Plan, expected_raw: Option<String>, original: Option<Plan>) -> AppResult<NoteDto> {
     let n = state.db.with(|c| {
         let remind = settings::load(c)?.remind_default;
+        if expected_raw.is_some_and(|s| notes::raw_and_created(c,id).map_or(true, |(text,_)| text!=s))
+            || original.is_some_and(|p| notes::current_plan(c,id).map_or(true,|current| current!=p)) {
+            return Err(AppError::invalid("편집 중 기록이 변경되었습니다. 창을 닫고 다시 열어 주세요."));
+        }
         notes::apply_plan(c, id, &plan, ApplyMode::Manual, util::now(), &remind)?;
         notes::get_note(c, id)
     })?;

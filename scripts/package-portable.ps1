@@ -11,14 +11,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Tools = Join-Path (Split-Path -Parent $Root) 'teachers_note-tools'
+$cargoCache = $env:CARGO_HOME
 . (Join-Path $Tools 'env.ps1')
-if (-not $OutRoot) { $OutRoot = Join-Path $Root 'dist-portable' }
+if ($cargoCache) { $env:CARGO_HOME = $cargoCache }
+
 $Target = 'x86_64-pc-windows-gnullvm'
 $Release = Join-Path $Root "src-tauri\target\$Target\release"
 # 프로그램 버전 (tauri.conf.json) — 내려받는 파일 이름에 쓴다
 $appVersion = (Get-Content (Join-Path $Root 'src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
 # 빌드 결과 파일 이름 (3차 7번): 영문 Teachers_Note_버전 — 깃허브 릴리즈가 한글 파일 이름을 바꿔 저장하기 때문.
 # 사용자가 받아 쓰는 이름(교무수첩_버전.exe)은 릴리즈 표시 이름·홈페이지 내려받기·바탕화면 복사에서 붙인다.
+if (-not $OutRoot) { $OutRoot = Join-Path $Root "dist-portable-$appVersion" }
 $PkgName = 'teachers_note'
 $Pkg = Join-Path $OutRoot $PkgName
 $ZipName = "Teachers_Note_${appVersion}_portable.zip"
@@ -40,7 +43,7 @@ $runtimeSrc = Join-Path $Root 'src-tauri\runtime\llama.cpp'
 if (-not (Test-Path (Join-Path $runtimeSrc 'llama-server.exe'))) { throw 'runtime\llama.cpp 가 준비되지 않았습니다. scripts\prepare-runtime.ps1 을 먼저 실행하세요.' }
 
 Step '2. 폴더 조립'
-if (Test-Path $OutRoot) { Remove-Item -Recurse -Force $OutRoot }
+if (Test-Path -LiteralPath $OutRoot) { throw "기존 배포 폴더를 보존합니다. 새 -OutRoot 를 지정하세요. $OutRoot" }
 New-Item -ItemType Directory -Force $Pkg, "$Pkg\resources", "$Pkg\licenses", "$Pkg\runtime" | Out-Null
 Copy-Item $exe $Pkg
 Copy-Item (Join-Path $Release 'WebView2Loader.dll') $Pkg
@@ -53,8 +56,9 @@ foreach ($n in 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt') {
 }
 
 # 모델 카탈로그 (주소·크기·SHA-256·라이선스) 를 투명하게 공개
-& $exe --export-catalog (Join-Path $Pkg 'resources\model-catalog.json')
-Start-Sleep -Milliseconds 300
+$catalogPath = Join-Path $Pkg 'resources\model-catalog.json'
+$export = Start-Process -FilePath $exe -ArgumentList @('--export-catalog', ('"' + $catalogPath + '"')) -WindowStyle Hidden -Wait -PassThru
+if ($export.ExitCode -ne 0) { throw '모델 카탈로그 내보내기 실패' }
 if (-not (Test-Path (Join-Path $Pkg 'resources\model-catalog.json'))) { throw '모델 카탈로그를 내보내지 못했습니다' }
 
 Step '3. 제3자 라이선스'
@@ -283,6 +287,7 @@ if (Test-Path $mp) {
       $name = (($out -split "`n") | Where-Object { $_ -match '^Threat\s' }) -join ' '
       throw "Windows 보안이 $(Split-Path $f -Leaf) 을(를) 위협으로 판정했습니다: $($name.Trim())"
     }
+    if ($LASTEXITCODE -ne 0) { Write-Warning "검사를 완료하지 못했습니다. $LASTEXITCODE"; continue }
     Write-Host "깨끗함: $(Split-Path $f -Leaf)"
   }
 } else {

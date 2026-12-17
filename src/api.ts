@@ -100,7 +100,7 @@ export const api = {
   reclassifyNote: (id: number) => call<void>("reclassify_note", { id }),
   reclassifyUnclassified: () => call<number>("reclassify_unclassified"),
   suggestPlan: (id: number) => call<Plan>("suggest_plan", { id }),
-  savePlan: (id: number, plan: Plan) => call<Note>("save_plan", { id, plan }),
+  savePlan: (id: number, plan: Plan, expectedRaw: string, original: Plan) => call<Note>("save_plan", { id, plan, expectedRaw, original }),
   resolveDate: (expr: string, base: string | null) => call<ResolvedDate | null>("resolve_date_expr", { expr, base }),
 
   // 학생

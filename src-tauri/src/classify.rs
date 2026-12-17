@@ -57,6 +57,9 @@ pub enum ItemOrigin {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlanItem {
+    /// 분류 수정 화면을 왕복하는 동안 기존 행을 구별한다. 저장할 때 원래 기록 소속인지 확인한다.
+    #[serde(default)]
+    pub row_id: Option<i64>,
     pub kind: ItemKind,
     pub text: String,
     #[serde(default)]
@@ -403,6 +406,7 @@ fn with_when(mut item: PlanItem, r: &Resolved) -> PlanItem {
 
 fn blank(kind: ItemKind, text: String, origin: ItemOrigin) -> PlanItem {
     PlanItem {
+        row_id: None,
         kind,
         text,
         students: vec![],
@@ -483,7 +487,7 @@ fn rule_plan_from(a: &Analysis, ctx: &Ctx) -> Plan {
         let title = item_title(raw, c.span, r.date.as_ref().filter(|d| c.span.contains(d.start)), r.time.as_ref());
         let r = task_when(r, a.today);
         let mut it = with_when(blank(ItemKind::Task, title, ItemOrigin::Rule), &r);
-        it.duty_id = c.duties.first().copied().or(single_duty);
+        it.duty_id = c.duties.first().copied().or_else(|| single_duty.filter(|_| c.students.is_empty() && !c.sentence_span.slice(raw).contains("전출")));
         for &m in &c.students {
             push_student(&mut it.students, plan_student(&a.students[m]));
         }
@@ -509,7 +513,7 @@ fn rule_plan_from(a: &Analysis, ctx: &Ctx) -> Plan {
             .sentences
             .iter()
             .enumerate()
-            .filter(|(si, _)| single_duty.is_some() || a.clauses.iter().any(|c| c.sentence == *si && c.duties.contains(did)))
+            .filter(|(si, _)| a.clauses.iter().any(|c| c.sentence == *si && c.duties.contains(did)))
             .map(|(_, s)| text::tidy(s.slice(raw)))
             .collect();
         let mut it = blank(ItemKind::Duty, text::truncate_chars(&sents.join(". "), 500), ItemOrigin::Rule);
@@ -519,7 +523,7 @@ fn rule_plan_from(a: &Analysis, ctx: &Ctx) -> Plan {
             .sentences
             .iter()
             .enumerate()
-            .filter(|(si, _)| single_duty.is_some() || a.clauses.iter().any(|c| c.sentence == *si && c.duties.contains(did)))
+            .filter(|(si, _)| a.clauses.iter().any(|c| c.sentence == *si && c.duties.contains(did)))
             .find(|(_, s)| a.dates.iter().any(|d| s.contains(d.start)))
             .map(|(_, s)| resolve_when(a, *s, false));
         if let Some(r) = first_date {
@@ -569,7 +573,7 @@ fn attach_profile(a: &Analysis, plan: &mut Plan) {
             }
         }
         // 문장에 이름이 없으면, 기록 전체에 학생이 한 명일 때 그 학생 ("홍길동 전학 옴. 주소 …")
-        if studs.is_empty() && everyone.len() == 1 {
+        if studs.is_empty() && everyone.len() == 1 && crate::profile::find_transfer(text).is_none() {
             studs = everyone.clone();
         }
         let span = *sent;
@@ -578,6 +582,10 @@ fn attach_profile(a: &Analysis, plan: &mut Plan) {
         };
         // 전학·전출·전입 (4차 3번): 학생 관찰이 아니라 교사가 처리할 일이다.
         // 명렬표 비고에 이어 적고 "○○○ 전출(전입) 서류 처리" 할 일을 만든다. 학생부 자료·일정으로는 보내지 않는다.
+        if crate::profile::cancelled_transfer(text) {
+            drop(&mut plan.items, &[ItemKind::Task, ItemKind::Event, ItemKind::Student]);
+            continue;
+        }
         if let Some(tr) = crate::profile::find_transfer(text) {
             let who: Vec<PlanStudent> = if !studs.is_empty() {
                 studs.clone()
@@ -758,7 +766,7 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
         let seg = span.slice(raw);
         let sentence = a.sentences.iter().find(|s| s.contains(span.start)).map(|s| s.slice(raw)).unwrap_or(seg);
 
-        // 2) 학생: 원문에 실제로 있는 이름만
+        // 2) 학생: 해당 문장 안에 근거가 있는 이름만
         let mut students: Vec<PlanStudent> = Vec::new();
         for name in &li.students {
             let n = name.trim();
@@ -767,7 +775,9 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
             }
             let bare = n.split_whitespace().last().unwrap_or(n);
             let bare = analysis::clean_name(bare).unwrap_or_else(|| bare.to_string());
-            if !raw.contains(bare.as_str()) {
+            let follow_up = (sentence.contains("보호자") || sentence.contains("담임"))
+                && a.students.iter().any(|s| s.name == bare) && a.students.iter().all(|s| s.name == bare);
+            if !sentence.contains(bare.as_str()) && !follow_up {
                 notes.push(format!("원문에 없는 이름(\"{n}\")을 제외했습니다."));
                 continue;
             }
@@ -790,8 +800,8 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
         let mut r = resolve_when(&a, span, kind == ItemKind::Task);
         if r.date.is_none() {
             let de = li.date.trim();
-            if !de.is_empty() && raw.contains(de) {
-                if let Some(h) = a.dates.iter().find(|h| h.expr.contains(de) || de.contains(h.expr.as_str())) {
+            if !de.is_empty() && sentence.contains(de) {
+                if let Some(h) = a.dates.iter().find(|h| a.sentences.iter().any(|s| s.contains(span.start) && s.contains(h.start)) && (h.expr.contains(de) || de.contains(h.expr.as_str()))) {
                     r.date = Some(h.clone());
                 }
             }
@@ -853,7 +863,7 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
             kind = if students.is_empty() { ItemKind::Memo } else { ItemKind::Student };
         }
         let mut duty_id = None;
-        if kind == ItemKind::Duty || li.duty > 0 {
+        if kind == ItemKind::Duty || (kind == ItemKind::Task && li.duty > 0) {
             let idx = li.duty;
             duty_id = if idx >= 1 && (idx as usize) <= ctx.duties.len() {
                 Some(ctx.duties[idx as usize - 1].id)
@@ -1015,9 +1025,9 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
                 }
             }
             ItemKind::Duty => {
-                // 등록한 담당업무 기록은 AI가 업무를 하나도 안 냈을 때만, 본인 업무(시험감독 등)는 같은 문장이 없을 때 더한다
+                // 다른 업무를 이미 찾았어도 원문에 명시된 담당업무를 빠뜨리지 않는다.
                 let missing = if ri.duty_id.is_some() {
-                    !items.iter().any(|i| i.kind == ItemKind::Duty)
+                    !items.iter().any(|i| i.kind == ItemKind::Duty && i.duty_id == ri.duty_id)
                 } else {
                     !covered(&items, &[ItemKind::Duty], &ri.text)
                 };
@@ -1114,7 +1124,7 @@ pub fn guard_llm(raw: &str, out: &LlmOutput, ctx: &Ctx) -> Plan {
     let duty_ids: Vec<i64> = merged.iter().filter(|i| i.kind == ItemKind::Duty).filter_map(|i| i.duty_id).collect();
     if duty_ids.len() == 1 {
         for it in merged.iter_mut().filter(|i| i.kind == ItemKind::Task && i.duty_id.is_none()) {
-            it.duty_id = Some(duty_ids[0]);
+            if it.students.is_empty() { it.duty_id = Some(duty_ids[0]); }
         }
     }
 
@@ -1339,6 +1349,35 @@ mod tests {
         let p = rule_plan("교무부장 회의 10.15. 14:00", &c2);
         assert_eq!(kinds(&p, ItemKind::Event).len(), 1, "{:?}", p.items);
         assert_eq!(kinds(&p, ItemKind::Duty).first().and_then(|d| d.duty_id), Some(7), "{:?}", p.items);
+    }
+
+    #[test]
+    fn school_aliases_and_negative_transfers() {
+        let roster = v101_roster();
+        for detail in ["전학공", "전문적 학습공동체", "전문적학습공동체"] {
+            let duties = [DutyEntry { id: 5, name: "교무부장".into(), detail:detail.into(),guide:String::new(),keywords:vec![] }];
+            let c = ctx(&roster,&duties);
+            for word in ["전학공","전문적 학습공동체","전문적 학습 공동체","전문적학습공동체"] {
+                let memo = format!("{word} 도서 취합 업무");
+                for p in [rule_plan(&memo,&c),guard_llm(&memo,&LlmOutput::default(),&c)] {
+                    assert_eq!(kinds(&p,ItemKind::Duty)[0].duty_id,Some(5));
+                    assert_eq!(kinds(&p,ItemKind::Task)[0].duty_id,Some(5));
+                    assert!(p.profile.is_empty() && p.guard_notes.iter().all(|s| !s.contains("전학 기록")));
+                }
+            }
+            let raw="1-1 심청이 수업 중 발표함. 금요일 전학공 회의";
+            let out=llm(r#"{"summary":"","items":[{"kind":"student","text":"1-1 심청이 수업 중 발표함","area":"subject","students":["심청"],"date":"금요일","duty":1}]}"#);
+            for p in [rule_plan(raw,&c),guard_llm(raw,&out,&c)] {
+                assert!(p.profile.is_empty() && kinds(&p,ItemKind::Task).is_empty(),"{p:?}");
+                assert_eq!(kinds(&p,ItemKind::Event).len(),1,"{p:?}");
+                assert_eq!(kinds(&p,ItemKind::Student)[0].date.as_deref(),Some("2026-09-29"));
+                assert!(!kinds(&p,ItemKind::Duty)[0].text.contains("심청"));
+            }
+            for raw in ["1-1 심청 전학 취소됨","1-1 심청 전학 계획 없음","1-1 심청 전학하지 않음","1-1 심청 전출 철회"] {
+                let p=guard_llm(raw,&LlmOutput::default(),&c);
+                assert!(p.profile.is_empty() && kinds(&p,ItemKind::Task).is_empty(),"{p:?}");
+            }
+        }
     }
 
     #[test]

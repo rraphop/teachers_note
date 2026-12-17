@@ -92,8 +92,6 @@ export function NoteCard({ note, highlight, terms }: { note: Note; highlight?: b
 
   const reclassify = async () => {
     try {
-      const d = await api.noteDetail(note.id);
-      if (d.has_user_changes && !(await confirmDialog("고치거나 완료한 항목이 있습니다. AI로 다시 분류하면 이 기록의 분류 결과가 새 결과로 바뀝니다. 계속할까요?", { okText: "다시 분류" }))) return;
       await api.reclassifyNote(note.id);
       toast("AI가 다시 정리합니다.");
       bump();
@@ -180,6 +178,12 @@ export function NoteCard({ note, highlight, terms }: { note: Note; highlight?: b
         <button className="link" onClick={() => setExpanded((x) => !x)}>
           {expanded ? "접기" : "전체 보기"}
         </button>
+      )}
+      {note.review_available && (
+        <div className="profile-confirm">
+          <strong>AI 제안이 있습니다. 기존 기록은 그대로입니다.</strong>
+          <button className="primary" disabled={note.status === "processing"} onClick={() => setEditing("edit")}>제안 확인</button>
+        </div>
       )}
       <NoteChips note={note} />
       <ProfileChips note={note} />

@@ -36,6 +36,7 @@ pub struct NoteDto {
     pub updated_at: String,
     pub raw_edited_at: Option<String>,
     pub status: String,
+    pub review_available: bool,
     pub status_reason: Option<String>,
     pub summary: Option<String>,
     pub summary_source: Option<String>,
@@ -67,7 +68,7 @@ const IS_WORK_SQL: &str = "(CASE WHEN notes.track='work' THEN 1 WHEN notes.track
 fn note_cols() -> String {
     format!(
         "id, raw_text, created_at, updated_at, raw_edited_at, status, status_reason, summary, summary_source,
-    classified_at, classified_by, guard_notes, unknown_names, track, {IS_WORK_SQL}, from_task_id, ref_note_id"
+    classified_at, classified_by, guard_notes, unknown_names, track, {IS_WORK_SQL}, from_task_id, ref_note_id, EXISTS(SELECT 1 FROM classification_reviews WHERE note_id=notes.id)"
     )
 }
 
@@ -95,6 +96,7 @@ fn map_note(r: &rusqlite::Row) -> rusqlite::Result<NoteDto> {
         is_work: r.get::<_, i64>(14)? != 0,
         from_task_id: r.get(15)?,
         ref_note_id: r.get(16)?,
+        review_available: r.get(17)?,
     })
 }
 
@@ -255,7 +257,7 @@ pub fn list_notes(conn: &Connection, f: &NoteFilter) -> AppResult<Vec<NoteDto>> 
 
 pub fn set_status(conn: &Connection, id: i64, status: &str, reason: Option<&str>, now: NaiveDateTime) -> AppResult<()> {
     conn.execute(
-        "UPDATE notes SET status=?2, status_reason=?3, updated_at=?4 WHERE id=?1",
+        "UPDATE notes SET ai_ticket=NULL, status=?2, status_reason=?3, updated_at=?4 WHERE id=?1",
         params![id, status, reason, util::fmt_dt(now)],
     )?;
     Ok(())
@@ -272,7 +274,9 @@ pub fn update_raw(conn: &Connection, id: i64, raw: &str, now: NaiveDateTime) -> 
     }
     let now_s = util::fmt_dt(now);
     let n = conn.execute(
-        "UPDATE notes SET raw_text=?2, raw_edited_at=?3, updated_at=?3 WHERE id=?1",
+        "UPDATE notes SET raw_text=?2, raw_edited_at=?3, updated_at=?3,
+        status=CASE WHEN status IN ('processing','pending') THEN 'failed' ELSE status END,
+        status_reason=CASE WHEN status IN ('processing','pending') THEN '원문이 수정되었습니다. 다시 분류해 주세요.' ELSE NULL END WHERE id=?1",
         params![id, text, now_s],
     )?;
     if n == 0 {
@@ -313,7 +317,32 @@ pub fn raw_and_created(conn: &Connection, id: i64) -> AppResult<(String, NaiveDa
     Ok((raw, created))
 }
 
-/// 파생 데이터가 교사 손을 탔는지 (다시 분류하면 덮어쓰므로 경고용)
+/// AI가 읽은 원문과 요청이 여전히 유효할 때만 결과를 반영한다.
+pub fn active_request(c: &Connection, id: i64, ticket: &str, raw: &str) -> AppResult<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND ai_ticket=?2 AND raw_text=?3 AND status='processing')",
+        params![id,ticket,raw], |r| r.get(0))?)
+}
+
+pub fn review(c: &Connection, id: i64) -> AppResult<Option<Plan>> {
+    let json: Option<String> = c.query_row("SELECT plan_json FROM classification_reviews WHERE note_id=?1", [id], |r| r.get(0)).optional()?;
+    Ok(json.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+
+pub fn save_ai_result(c: &mut Connection, id: i64, plan: &Plan, model: &str, now: NaiveDateTime, remind: &ReminderSpec) -> AppResult<()> {
+    // 명렬표 정보와 기존 분류는 교사의 선택 전까지 건드리지 않는다.
+    let previous: bool = c.query_row("SELECT classified_at IS NOT NULL FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+    if previous || has_user_changes(c,id)? || !plan.profile.is_empty() {
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO classification_reviews(note_id,plan_json) VALUES(?1,?2)", params![id,serde_json::to_string(plan)?])?;
+        tx.execute("UPDATE notes SET status=CASE WHEN classified_by='manual' THEN 'manual' ELSE 'classified' END,
+            status_reason=NULL, ai_ticket=NULL, updated_at=?2 WHERE id=?1", params![id,util::fmt_dt(now)])?;
+        tx.commit()?;
+        return Ok(());
+    }
+    apply_plan(c,id,plan,ApplyMode::Ai { model_id:model },now,remind)
+}
+
+/// 파생 데이터가 교사 손을 탔는지 확인한다.
 pub fn has_user_changes(conn: &Connection, id: i64) -> AppResult<bool> {
     let n: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM tasks WHERE note_id=?1 AND (edited=1 OR done=1 OR source='manual'))
@@ -341,14 +370,63 @@ fn source_of(origin: ItemOrigin, mode: &ApplyMode) -> &'static str {
     }
 }
 
-/// 분류 계획을 반영한다. 이 기록에서 나온 기존 파생 데이터는 모두 새 계획으로 바뀐다.
+/// 기존 행은 같은 종류와 같은 기록에서만 다시 사용한다. 미수정 행은 그대로 둔다.
+fn update_existing(c: &Connection, previous: &PlanItem, item: &PlanItem, id: i64, now: NaiveDateTime) -> AppResult<()> {
+    use crate::schedule;
+    if previous == item { return Ok(()); }
+    match item.kind {
+        ItemKind::Task => schedule::update_task(c,id,&schedule::TaskInput {
+            title:item.text.clone(), due_date:item.date.clone(), due_time:item.time.clone(),
+            date_expr:item.date_expr.clone(), duty_id:item.duty_id, done:Some(item.done), remind:item.remind.clone()
+        },now)?,
+        ItemKind::Duty => schedule::update_duty_log(c,id,&schedule::DutyLogInput {
+            content:item.text.clone(), date:item.date.clone(), time:item.time.clone(), date_expr:item.date_expr.clone(),
+            duty_id:item.duty_id, done:Some(item.done), remind:item.remind.clone()
+        },now)?,
+        ItemKind::Event => {
+            let e = schedule::get_event(c,id)?;
+            schedule::update_event(c,id,&schedule::EventInput {
+                layer:e.layer, title:item.text.clone(), start_date:item.date.clone().unwrap_or_default(),
+                end_date:if e.start_date == e.end_date {None} else {Some(e.end_date)}, time:item.time.clone(),
+                date_expr:item.date_expr.clone(), memo:item.memo.clone(), remind:item.remind.clone()
+            },now)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn remove_old(c:&Connection, old:&PlanItem) -> AppResult<()> {
+    let Some(id)=old.row_id else {return Ok(())};
+    match old.kind {
+        ItemKind::Task => crate::schedule::delete_task(c,id)?,
+        ItemKind::Event => crate::schedule::delete_event(c,id)?,
+        ItemKind::Duty => crate::schedule::delete_duty_log(c,id)?,
+        ItemKind::Student => {
+            if c.execute("DELETE FROM observations WHERE id=?1 AND excluded=0 AND NOT EXISTS
+                (SELECT 1 FROM record_draft_sources WHERE observation_id=?1)",[id])? == 0 {
+                return Err(AppError::invalid("참고자료에서 제외했거나 초안에 사용한 관찰입니다. 학생부 자료에서 먼저 확인해 주세요."));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 변경된 항목만 한 트랜잭션에서 반영한다.
 pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyMode, now: NaiveDateTime, default_remind: &ReminderSpec) -> AppResult<()> {
     let tx = conn.transaction()?;
     let (_, created) = raw_and_created(&tx, note_id)?;
     let note_date = util::fmt_d(created.date());
-    reminders::delete_for_note(&tx, note_id)?;
-    for t in ["tasks", "events", "duty_logs", "observations", "note_students"] {
-        tx.execute(&format!("DELETE FROM {t} WHERE note_id=?1"), params![note_id])?;
+    let previous = current_plan(&tx,note_id)?;
+    let mut remaining = previous.items;
+    tx.execute("DELETE FROM classification_reviews WHERE note_id=?1",[note_id])?;
+    // 할 일에 연결했던 학생도 함께 보존한다.
+    if !plan.items.iter().any(|i| i.kind==ItemKind::Task && i.row_id.is_some()) {
+        tx.execute("DELETE FROM note_students WHERE note_id=?1",[note_id])?;
+    } else {
+        tx.execute("DELETE FROM note_students WHERE note_id=?1 AND student_id IN
+            (SELECT student_id FROM observations WHERE note_id=?1)",[note_id])?;
     }
     let now_s = util::fmt_dt(now);
     let mut unresolved: Vec<String> = plan.unknown_names.clone();
@@ -363,6 +441,19 @@ pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyM
         if text.is_empty() {
             continue;
         }
+        let existing = if let Some(id) = item.row_id {
+            let pos = remaining.iter().position(|p| p.kind==item.kind && p.row_id==Some(id))
+                .ok_or_else(|| AppError::invalid("분류 내용이 변경되었습니다. 창을 닫고 다시 열어 주세요."))?;
+            let old=remaining.remove(pos);
+            if item.kind != ItemKind::Student {
+                update_existing(&tx,&old,item,id,now)?;
+                if item.kind == ItemKind::Task {
+                    link_students(&tx,note_id,&item.students,created,source,&mut unresolved)?;
+                }
+                continue;
+            }
+            Some((id,old))
+        } else { None };
         let date = util::opt_date(item.date.as_deref())?;
         let time = util::opt_time(item.time.as_deref())?;
         // "5교시 소방 대피 훈련"처럼 시각 대신 교시를 적었으면 그날 일과 시간의 교시 시작 시각을 넣는다
@@ -399,6 +490,25 @@ pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyM
                 if ids.is_empty() {
                     // 학생이 없거나 정하지 못했으면 관찰 내용이 사라지지 않도록 '학생 미지정'으로 남긴다
                     ids.push(-1);
+                }
+                if let Some((id,old)) = existing {
+                    let original = old.students.first().and_then(|s|s.student_id).unwrap_or(-1);
+                    if !ids.contains(&original) {
+                        if tx.query_row("SELECT EXISTS(SELECT 1 FROM record_draft_sources WHERE observation_id=?1)",[id],|r|r.get::<_,bool>(0))? {
+                            return Err(AppError::invalid("초안 근거로 사용한 관찰의 학생을 변경할 수 없습니다. 학생부 자료에서 먼저 확인해 주세요."));
+                        }
+                    }
+                    let keep = ids.iter().position(|s| *s==original).unwrap_or(0);
+                    let sid=ids.remove(keep);
+                    if old!=*item {
+                        let subject = if old.area==item.area {None} else {Some(crate::records::infer_subject(&tx,item.area,text,(sid>0).then_some(sid))?)};
+                        tx.execute("UPDATE observations SET content=?1,area=?2,student_id=?3,observed_on=?4,
+                            subject=coalesce(?5,subject),edited=1,updated_at=?6 WHERE id=?7",
+                            params![text,area,(sid>0).then_some(sid),observed,subject,now_s,id])?;
+                    }
+                    if sid>0 {
+                        tx.execute("INSERT OR IGNORE INTO note_students(note_id,student_id,source) VALUES(?1,?2,?3)",params![note_id,sid,source])?;
+                    }
                 }
                 for sid in ids {
                     let sid_opt = if sid > 0 { Some(sid) } else { None };
@@ -451,7 +561,9 @@ pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyM
                         now_s
                     ],
                 )?;
-                new_targets.push((TargetKind::Task, tx.last_insert_rowid()));
+                let task_id = tx.last_insert_rowid();
+                new_targets.push((TargetKind::Task, task_id));
+                if item.done { crate::schedule::sync_done_record(&tx,task_id,now)?; }
                 link_students(&tx, note_id, &item.students, created, source, &mut unresolved)?;
             }
             ItemKind::Event => {
@@ -493,6 +605,7 @@ pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyM
         }
     }
 
+    for old in &remaining { remove_old(&tx,old)?; }
     // 기록 속 개인정보 → 학생 명렬표, 특이사항 → 질문 (학생부 자료·할 일로는 보내지 않는다)
     crate::profile::apply(&tx, note_id, &plan.profile, &plan.specials, source_of(ItemOrigin::Rule, &mode), created, now, &mut unresolved)?;
 
@@ -506,7 +619,7 @@ pub fn apply_plan(conn: &mut Connection, note_id: i64, plan: &Plan, mode: ApplyM
     };
     let summary = plan.summary.trim();
     tx.execute(
-        "UPDATE notes SET status=?2, status_reason=NULL, summary=?3, summary_source=?4, classified_at=?5, classified_by=?6,
+        "UPDATE notes SET status=?2, ai_ticket=NULL, status_reason=NULL, summary=?3, summary_source=?4, classified_at=?5, classified_by=?6,
             guard_notes=?7, unknown_names=?8, updated_at=?5 WHERE id=?1",
         params![
             note_id,
@@ -575,62 +688,27 @@ fn describe_unresolved(conn: &Connection, ps: &PlanStudent) -> AppResult<String>
 pub fn current_plan(conn: &Connection, note_id: i64) -> AppResult<Plan> {
     let note = get_note(conn, note_id)?;
     let mut items: Vec<PlanItem> = Vec::new();
-    // 관찰: 같은 내용·영역·날짜는 한 항목으로 묶는다
-    let mut groups: BTreeMap<(String, String, String, String, i64), Vec<PlanStudent>> = BTreeMap::new();
-    let mut order: Vec<(String, String, String, String, i64)> = Vec::new();
+    // 한 학생의 한 관찰마다 행 번호를 유지한다. 같은 내용이어도 과목과 제외 여부는 다를 수 있다.
     {
-        let mut st = conn.prepare(
-            "SELECT o.content, o.area, o.observed_on, o.source, o.edited, o.student_id, s.name, c.label, s.number
-             FROM observations o LEFT JOIN students s ON s.id=o.student_id LEFT JOIN classes c ON c.id=s.class_id
-             WHERE o.note_id=?1 ORDER BY o.id",
-        )?;
-        let rows = st.query_map(params![note_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-            ))
-        })?;
-        for row in rows {
-            let (content, area, observed, source, edited, sid, name, label, number) = row?;
-            let key = (content, area, observed, source, edited);
-            if !groups.contains_key(&key) {
-                order.push(key.clone());
+        let mut st=conn.prepare("SELECT o.id,o.content,o.area,o.observed_on,o.source,o.edited,o.student_id,s.name,c.label,s.number
+            FROM observations o LEFT JOIN students s ON s.id=o.student_id LEFT JOIN classes c ON c.id=s.class_id
+            WHERE o.note_id=?1 ORDER BY o.id")?;
+        let mut rows=st.query([note_id])?;
+        while let Some(r)=rows.next()? {
+            let mut students=Vec::new();
+            if let Some(sid)=r.get::<_,Option<i64>>(6)? {
+                students.push(PlanStudent{student_id:Some(sid),name:r.get(7)?,class_label:r.get(8)?,number:r.get(9)?,candidates:vec![]});
             }
-            let e = groups.entry(key).or_default();
-            if let (Some(id), Some(n)) = (sid, name) {
-                e.push(PlanStudent { student_id: Some(id), name: n, class_label: label, number, candidates: vec![] });
-            }
+            items.push(PlanItem{
+                row_id:Some(r.get(0)?),kind:ItemKind::Student,text:r.get(1)?,students,area:Area::parse(&r.get::<_,String>(2)?),
+                date:Some(r.get(3)?),origin:if r.get::<_,String>(4)?=="manual"{ItemOrigin::Manual}else{ItemOrigin::Ai},
+                edited:r.get(5)?,duty_id:None,time:None,date_expr:None,approximate:false,remind:None,done:false,memo:None
+            });
         }
-    }
-    for key in order {
-        let students = groups.remove(&key).unwrap_or_default();
-        let (content, area, observed, source, edited) = key;
-        items.push(PlanItem {
-            kind: ItemKind::Student,
-            text: content,
-            students,
-            area: Area::parse(&area),
-            duty_id: None,
-            date: Some(observed),
-            time: None,
-            date_expr: None,
-            approximate: false,
-            remind: None,
-            origin: if source == "manual" { ItemOrigin::Manual } else { ItemOrigin::Ai },
-            done: false,
-            edited: edited != 0,
-            memo: None,
-        });
     }
     for t in crate::schedule::query_tasks(conn, "note_id=?1 ORDER BY id", &[&note_id])? {
         items.push(PlanItem {
+            row_id: Some(t.id),
             kind: ItemKind::Task,
             text: t.title,
             students: vec![],
@@ -649,6 +727,7 @@ pub fn current_plan(conn: &Connection, note_id: i64) -> AppResult<Plan> {
     }
     for e in crate::schedule::query_events(conn, "note_id=?1 ORDER BY id", &[&note_id])? {
         items.push(PlanItem {
+            row_id: Some(e.id),
             kind: ItemKind::Event,
             text: e.title,
             students: vec![],
@@ -667,6 +746,7 @@ pub fn current_plan(conn: &Connection, note_id: i64) -> AppResult<Plan> {
     }
     for d in crate::schedule::query_duty_logs(conn, "note_id=?1 ORDER BY id", &[&note_id])? {
         items.push(PlanItem {
+            row_id: Some(d.id),
             kind: ItemKind::Duty,
             text: d.content,
             students: vec![],
@@ -724,6 +804,60 @@ mod tests {
     }
     fn spec() -> ReminderSpec {
         ReminderSpec { enabled: true, offsets: vec![1], time: "08:30".into(), custom_at: None }
+    }
+
+    #[test]
+    fn edit_preserves_draft_evidence_and_completion() {
+        let db=Db::open_in_memory().unwrap();
+        let mut c=db.lock();
+        let id=create_note(&c,"수업 기록",now()).unwrap();
+        c.execute_batch("INSERT INTO students(name,created_at,updated_at) VALUES ('가상','x','x');
+            INSERT INTO observations(note_id,student_id,area,content,observed_on,source,created_at,updated_at,subject,excluded)
+            VALUES(1,1,'subject','발표','2026-09-29','ai','x','x','과학',1),(1,1,'subject','발표','2026-09-29','ai','x','x','영어',0);
+            INSERT INTO record_drafts(student_id,area,body,generated_by,reviewed,created_at,updated_at,subject)
+            VALUES(1,'subject','최종안','manual',1,'x','x','영어');
+            INSERT INTO record_draft_sources VALUES(1,2);
+            INSERT INTO tasks(note_id,title,done,done_at,source,created_at,updated_at,remind_enabled,due_date)
+            VALUES(1,'직접 수정',1,'2026-09-28T09:00:00','manual','x','x',1,'2026-10-16')").unwrap();
+        let mut p=current_plan(&c,id).unwrap();
+        assert_eq!(p.items.len(),3);
+        p.summary="교사가 수정한 요약".into();
+        p.items[1].text="영어 발표".into();
+        apply_plan(&mut c,id,&p,ApplyMode::Manual,now(),&spec()).unwrap();
+        save_ai_result(&mut c,id,&Plan::default(),"test",now(),&spec()).unwrap();
+        assert!(review(&c,id).unwrap().is_some());
+        assert_eq!(current_plan(&c,id).unwrap().summary,p.summary);
+        assert_eq!(c.query_row("SELECT subject || excluded FROM observations WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"과학1");
+        assert_eq!(c.query_row("SELECT o.subject || o.content FROM observations o JOIN record_draft_sources d ON d.observation_id=o.id WHERE d.draft_id=1",[],|r|r.get::<_,String>(0)).unwrap(),"영어영어 발표");
+        let task=crate::schedule::get_task(&c,1).unwrap();
+        assert!(task.done && task.remind.enabled && task.title=="직접 수정");
+        assert_eq!(task.done_at.as_deref(),Some("2026-09-28T09:00:00"));
+        assert!(apply_plan(&mut c,id,&Plan::default(),ApplyMode::Manual,now(),&spec()).is_err());
+        assert_eq!(current_plan(&c,id).unwrap().items.len(),3);
+    }
+
+    #[test]
+    fn stale_result_and_roster_require_review() {
+        let db=Db::open_in_memory().unwrap();
+        let mut c=db.lock();
+        let raw="2-1 홍길동 OO중 전학예정";
+        let id=create_note(&c,raw,now()).unwrap();
+        c.execute("UPDATE notes SET status='processing',ai_ticket='a'",[]).unwrap();
+        assert!(active_request(&c,id,"a",raw).unwrap());
+        let p=classify::rule_plan(raw,&Ctx{today:now().date(),roster:&[],duties:&[]});
+        assert!(!p.profile.is_empty());
+        save_ai_result(&mut c,id,&p,"test",now(),&spec()).unwrap();
+        assert!(review(&c,id).unwrap().is_some());
+        assert_eq!(c.query_row("SELECT count(*) FROM students",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(c.query_row("SELECT count(*) FROM tasks",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        c.execute("UPDATE notes SET status='processing',ai_ticket='b'",[]).unwrap();
+        update_raw(&c,id,"전학 취소",now()).unwrap();
+        assert!(!active_request(&c,id,"b",raw).unwrap());
+        assert!(review(&c,id).unwrap().is_none());
+        update_raw(&c,id,raw,now()).unwrap();
+        assert!(!active_request(&c,id,"b",raw).unwrap());
+        apply_plan(&mut c,id,&p,ApplyMode::Manual,now(),&spec()).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM students WHERE remark LIKE '%전학 예정%'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 
     #[test]

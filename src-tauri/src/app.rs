@@ -6,7 +6,7 @@ use crate::device;
 use crate::error::{AppError, AppResult};
 use crate::llm::{self, ChatBackend};
 use crate::models::{self, Downloader};
-use crate::notes::{self, ApplyMode};
+use crate::notes;
 use crate::paths::AppPaths;
 use crate::reminders;
 use crate::runtime::{LaunchConfig, Runtime, RuntimeError, RuntimeState};
@@ -99,34 +99,36 @@ impl ChatBackend for RuntimeBackend<'_> {
     }
 }
 
+pub const WAITING: &str = "AI 분류를 기다리고 있습니다.";
 pub const NO_MODEL_REASON: &str =
     "AI 모델이 아직 설치되지 않았습니다. 설정 > AI 모델에서 설치하면 다시 분류할 수 있고, 지금은 '직접 분류'로 정리할 수 있습니다.";
 
 /// 기록 하나를 AI 로 분류한다 (DB 잠금은 짧게만 잡는다)
 pub fn classify_one(state: &AppState, note_id: i64, forced: bool) -> AppResult<()> {
-    // 할 일을 끝내 남긴 완료 기록은 이미 끝난 일이라 AI 가 다시 할 일로 정리하지 않는다 (3차 5·6번)
-    let from_task: Option<i64> = state.db.with(|c| Ok(c.query_row("SELECT from_task_id FROM notes WHERE id=?1", rusqlite::params![note_id], |r| r.get(0))?))?;
-    if from_task.is_some() {
-        state.db.with(|c| notes::set_status(c, note_id, "classified", None, util::now()))?;
-        (state.emit)("note-updated", json!({ "id": note_id }));
-        return Ok(());
-    }
-    let (raw, created, roster, duty_list, auto, remind_default) = state.db.with(|c| {
-        let (raw, created) = notes::raw_and_created(c, note_id)?;
+    let cfg = launch_config(&state.db, &state.paths)?;
+    let start = state.db.with(|c| {
+        let note = notes::get_note(c,note_id)?;
+        if note.status != "pending" { return Ok(None); }
+        if note.from_task_id.is_some() {
+            notes::set_status(c,note_id,"classified",None,util::now())?;
+            return Ok(None);
+        }
         let s = settings::load(c)?;
-        Ok((raw, created, students::roster(c)?, duties::duty_entries(c)?, s.ai_auto_classify, s.remind_default))
+        if !s.ai_auto_classify && !forced {
+            notes::set_status(c,note_id,"pending",Some("자동 분류가 꺼져 있습니다. 'AI로 분류'를 누르면 분류합니다."),util::now())?;
+            return Ok(None);
+        }
+        let Some(cfg)=cfg else {
+            notes::set_status(c,note_id,"failed",Some(NO_MODEL_REASON),util::now())?;
+            return Ok(None);
+        };
+        let (raw,created)=notes::raw_and_created(c,note_id)?;
+        let ticket:String=c.query_row("UPDATE notes SET ai_ticket=hex(randomblob(16)),status='processing',
+            status_reason='AI가 정리하고 있습니다.' WHERE id=?1 RETURNING ai_ticket",[note_id],|r|r.get(0))?;
+        Ok(Some((raw,created,students::roster(c)?,duties::duty_entries(c)?,s.remind_default,cfg,ticket)))
     })?;
-    if !auto && !forced {
-        state.db.with(|c| notes::set_status(c, note_id, "pending", Some("자동 분류가 꺼져 있습니다. 'AI로 분류'를 누르면 분류합니다."), util::now()))?;
-        return Ok(());
-    }
-    let Some(cfg) = launch_config(&state.db, &state.paths)? else {
-        state.db.with(|c| notes::set_status(c, note_id, "failed", Some(NO_MODEL_REASON), util::now()))?;
-        (state.emit)("note-updated", json!({ "id": note_id }));
-        return Ok(());
-    };
-    state.db.with(|c| notes::set_status(c, note_id, "processing", Some("AI가 정리하고 있습니다."), util::now()))?;
     (state.emit)("note-updated", json!({ "id": note_id }));
+    let Some((raw,created,roster,duty_list,remind_default,cfg,ticket))=start else {return Ok(())};
 
     // 입력창 옆 'AI 정리 중' 진행 표시: 원문 저장 10% → 이름 대조 25% → AI 분류 25~85%(받은 글자 수로 짐작) → 안전 점검 95% → 배치 100%
     let progress = |stage: &str, percent: u32| {
@@ -160,11 +162,11 @@ pub fn classify_one(state: &AppState, note_id: i64, forced: bool) -> AppResult<(
         Ok(out) => {
             progress("guard", 95);
             state.db.with(|c| {
-                // 처리하는 동안 기록이 지워졌으면 결과를 버린다
-                if notes::raw_and_created(c, note_id).is_err() {
+                // 원문 수정·수동 저장·삭제·새 요청이 먼저 반영되었다면 이전 응답은 버린다.
+                if !notes::active_request(c,note_id,&ticket,&raw)? {
                     return Ok(());
                 }
-                notes::apply_plan(c, note_id, &out.plan, ApplyMode::Ai { model_id: &cfg.model_id }, now, &remind_default)?;
+                notes::save_ai_result(c,note_id,&out.plan,&cfg.model_id,now,&remind_default)?;
                 c.execute(
                     "INSERT INTO ai_runs(note_id, model_id, started_at, finished_at, ok, duration_ms, raw_output) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
                     params![note_id, cfg.model_id, started_at, util::fmt_dt(now), ms, out.raw_output],
@@ -176,7 +178,7 @@ pub fn classify_one(state: &AppState, note_id: i64, forced: bool) -> AppResult<(
         }
         Err(e) => {
             state.db.with(|c| {
-                if notes::raw_and_created(c, note_id).is_err() {
+                if !notes::active_request(c,note_id,&ticket,&raw)? {
                     return Ok(());
                 }
                 notes::set_status(c, note_id, "failed", Some(&format!("AI 분류 실패: {}", e.message)), now)?;
@@ -205,10 +207,18 @@ pub fn spawn_worker(state: Arc<AppState>, rx: Receiver<Job>) {
                     Job::Classify { note_id, forced } => {
                         if let Err(e) = classify_one(&state, note_id, forced) {
                             crate::logging::warn(&format!("분류 작업 오류: note={note_id} {e}"));
-                            let _ = state.db.with(|c| notes::set_status(c, note_id, "failed", Some(&e.to_string()), util::now()));
+                            let _ = state.db.with(|c| {
+                                c.execute("UPDATE notes SET status='failed',status_reason=?2 WHERE id=?1 AND status='processing'",params![note_id,e.to_string()])?;
+                                Ok(())
+                            });
                             (state.emit)("note-updated", json!({ "id": note_id }));
                         }
                         state.queued.lock().unwrap_or_else(|e| e.into_inner()).remove(&note_id);
+                        // 처리 중 원문 수정 후 곧바로 다시 분류를 눌렀다면 새 요청을 놓치지 않는다.
+                        if state.db.with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND status='pending' AND status_reason=?2)",
+                            params![note_id,WAITING],|r|r.get::<_,bool>(0))?)).unwrap_or(false) {
+                            state.enqueue(note_id,true);
+                        }
                     }
                 }
             }

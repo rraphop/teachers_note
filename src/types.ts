@@ -55,6 +55,7 @@ export interface TtEntry {
 }
 
 export interface Note {
+  review_available?: boolean;
   id: number;
   raw_text: string;
   created_at: string;
@@ -144,6 +145,7 @@ export interface PlanStudent {
 }
 
 export interface PlanItem {
+  row_id?: number | null;
   kind: ItemKind;
   text: string;
   students: PlanStudent[];
@@ -181,6 +183,7 @@ export interface AiRun {
 }
 
 export interface NoteDetail {
+  review: Plan | null;
   note: Note;
   plan: Plan;
   has_user_changes: boolean;

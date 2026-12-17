@@ -255,13 +255,23 @@ pub struct Transfer {
 
 // "전학년"(모든 학년)·"전학생 대상"(모든 학생)은 학적 변동이 아니다
 static RE_TR_IN: Lazy<Regex> = Lazy::new(|| Regex::new(r"전입|전학\s*(?:옴|왔|와서|온다|오기로|올\s)|전학생\s*(?:이\s*)?(?:옴|왔|온|들어)").unwrap());
-static RE_TR_OUT: Lazy<Regex> = Lazy::new(|| Regex::new(r"전출|전학(?:[^년생]|$)").unwrap());
+static RE_TR_OUT: Lazy<Regex> = Lazy::new(|| Regex::new(r"전출|전학(?:[^년생공]|$)").unwrap());
 static RE_TR_FROM: Lazy<Regex> = Lazy::new(|| Regex::new(r"([가-힣A-Za-z0-9]+?)(?:에서|으로부터|로부터)\s*(?:전입|전학)").unwrap());
 static RE_TR_TO: Lazy<Regex> = Lazy::new(|| Regex::new(r"([가-힣A-Za-z0-9]+?)(?:으로|로|에)?\s*(?:전출|전학)").unwrap());
 static RE_TR_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"이름\s*(?:은|는|:)?\s*([가-힣]{2,4})").unwrap());
 static RE_TR_CLASS: Lazy<Regex> = Lazy::new(|| Regex::new(r"([1-6])\s*-\s*([0-9]{1,2})").unwrap());
 
+pub fn cancelled_transfer(s: &str) -> bool {
+    static NEGATED: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r"(?:전학|전출|전입)[^.,!?\n]{0,20}(?:취소|철회|무산|보류|없(?:음|다|는|어|습니다)|아니|아님|않|안\s*(?:감|옴|가|하|함))|(?:취소|철회|무산)된?\s*(?:전학|전출|전입)"
+    ).unwrap());
+    NEGATED.is_match(&s.replace("전학공", "공동체"))
+}
+
 pub fn find_transfer(sentence: &str) -> Option<Transfer> {
+    if cancelled_transfer(sentence) { return None; }
+    let cleaned = sentence.replace("전학공", "공동체");
+    let sentence = cleaned.as_str();
     let t = sentence.trim();
     let incoming = RE_TR_IN.is_match(t);
     if !incoming && !RE_TR_OUT.is_match(t) {

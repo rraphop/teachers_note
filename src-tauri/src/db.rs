@@ -27,6 +27,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, include_str!("../migrations/0008_memos.sql")),
     (9, include_str!("../migrations/0009_profile.sql")),
     (10, include_str!("../migrations/0010_task_done_records.sql")),
+    (11, include_str!("../migrations/0011_safe_classification.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -55,15 +56,14 @@ impl Db {
     /// (형식 올리기는 트랜잭션이라 실패하면 그대로지만, 새 버전에서 문제가 생겨도 되돌릴 수 있게)
     pub fn open_with_upgrade_backup(path: &Path, backups_dir: &Path) -> AppResult<Db> {
         if path.exists() {
-            if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
-                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-                let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-                if v > 0 && v < latest_version() {
-                    match crate::backup::backup_with(&conn, backups_dir, &format!("before-update-v{v}")) {
-                        Ok(p) => crate::logging::info(&format!("업데이트 전 백업: {}", p.display())),
-                        Err(e) => crate::logging::error(&format!("업데이트 전 백업 실패 (계속 진행): {e}")),
-                    }
-                }
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if v > 0 && v < latest_version() {
+                let p = crate::backup::backup_with(&conn, backups_dir, &format!("before-update-v{v}"))
+                    .map_err(|e| AppError::msg(format!("업데이트 전 백업을 저장하지 못했습니다. 기존 기록은 변경하지 않았습니다. {e}")))?;
+                crate::backup::inspect_file(&p)?;
+                crate::logging::info(&format!("업데이트 전 백업: {}", p.display()));
             }
         }
         Db::open(path)
@@ -206,6 +206,43 @@ pub fn delete_setting(conn: &Connection, key: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_101_preserves_rows_and_retired_task_ids() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("notebook.db");
+        let backup=dir.path().join("backup");
+        {
+            let c=Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            for (_,sql) in MIGRATIONS.iter().take(10) { c.execute_batch(sql).unwrap(); }
+            c.execute_batch("PRAGMA user_version=10;
+                INSERT INTO app_meta VALUES('app','teachers_note');
+                INSERT INTO notes(id,raw_text,created_at,updated_at,from_task_id) VALUES(1,'완료 이력','x','x',8);
+                INSERT INTO tasks(id,title,source,created_at,updated_at) VALUES(7,'기존 할 일','manual','x','x');
+                INSERT INTO reminders(target_kind,target_id,fire_at,label) VALUES('task',7,'2030-01-01T10:00:00','기한');
+                INSERT INTO settings VALUES('test','유지')").unwrap();
+        }
+        std::fs::write(&backup,b"blocked").unwrap();
+        assert!(Db::open_with_upgrade_backup(&path,&backup).is_err());
+        let b=dir.path().join("copies");
+        let db=Db::open_with_upgrade_backup(&path,&b).unwrap();
+        let saved=crate::backup::list(&b);
+        assert_eq!(saved.len(),1);
+        assert_eq!(crate::backup::inspect_file(&b.join(&saved[0].name)).unwrap().version,10);
+        let c=db.lock();
+        assert_eq!(get_setting(&c,"test").unwrap().as_deref(),Some("유지"));
+        assert_eq!(c.query_row("SELECT title FROM tasks JOIN reminders ON tasks.id=target_id WHERE target_id=7",[],|r|r.get::<_,String>(0)).unwrap(),"기존 할 일");
+        let now=crate::util::now();
+        for _ in 0..2 {
+            c.execute("INSERT INTO tasks(title,source,created_at,updated_at) VALUES('새 할 일','manual','x','x')",[]).unwrap();
+            let id=c.last_insert_rowid();
+            assert!(id>8);
+            crate::schedule::set_task_done(&c,id,true,now).unwrap();
+            crate::schedule::delete_task(&c,id).unwrap();
+        }
+        assert_eq!(c.query_row("SELECT count(*) FROM notes WHERE from_task_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    }
 
     #[test]
     fn migrate_and_reopen() {

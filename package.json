@@ -1,7 +1,7 @@
 {
   "name": "teachers_note",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "UNLICENSED",
   "type": "module",
   "description": "로컬 AI 교무수첩 (Local Teacher Notebook)",

@@ -184,6 +184,13 @@ impl DutyEntry {
                 v.push(k.to_string());
             }
         }
+        // 업무분장과 메모 어느 쪽에 약칭을 쓰더라도 같은 업무로 찾는다.
+        for (abbr, full) in [("전학공", "전문적학습공동체"), ("생기부", "학교생활기록부"),
+            ("창체", "창의적체험활동"), ("행특", "행동특성및종합의견"), ("세특", "세부능력및특기사항")] {
+            if v.iter().any(|s| s.contains(abbr) || compact_term(s).contains(full)) {
+                v.extend([abbr.to_owned(), full.to_owned()]);
+            }
+        }
         v.sort();
         v.dedup();
         v
@@ -310,7 +317,7 @@ const NAME_STOPWORDS: [&str; 41] = [
 ];
 /// 이름처럼 보여도 사람 이름이 아닌 말 ("전학생"은 성 '전' + 두 글자처럼 보인다)
 fn is_name_stopword(name: &str) -> bool {
-    NAME_STOPWORDS.contains(&name) || name.ends_with("학생") || name.ends_with("생들")
+    name == "전학공" || NAME_STOPWORDS.contains(&name) || name.ends_with("학생") || name.ends_with("생들")
 }
 const DOUBLE_SURNAMES: [&str; 8] = ["남궁", "황보", "제갈", "선우", "독고", "사공", "서문", "동방"];
 const NAME_TAIL_WORDS: [&str; 12] = ["지각", "결석", "조퇴", "결과", "학생", "상담", "발표", "외출", "등교", "하교", "면담", "보건"];
@@ -786,7 +793,14 @@ static RE_ORG_BEFORE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[가-힣A-Za-z○◯]{1,10}(?:중|고|초|여중|여고|중학교|고등학교|초등학교)\s*$").unwrap());
 
 /// 낱말이 원문에 '내 업무'로 쓰였는가: 다른 학교 이름 뒤에 붙은 직함으로만 나오면 아니다
+fn compact_term(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 pub fn mentions_as_own(s: &str, term: &str) -> bool {
+    if matches!(term, "전문적학습공동체" | "학교생활기록부" | "창의적체험활동" | "행동특성및종합의견" | "세부능력및특기사항") {
+        return compact_term(s).contains(term);
+    }
     s.match_indices(term).any(|(pos, _)| !RE_ORG_BEFORE.is_match(&s[..pos]))
 }
 
@@ -865,7 +879,7 @@ impl Analysis {
         }
         let has_deadline = c.dates.iter().any(|d| d.deadline);
         // "~까지"가 붙은 기한은 그 자체로 해야 할 일이다 ("금요일까지 결석계")
-        if has_deadline || (c.action && c.obligation) {
+        if has_deadline || (c.action && c.obligation) || (!c.duties.is_empty() && self.clause_text(idx).contains("취합") && !self.clause_text(idx).contains("완료")) {
             return true;
         }
         // 행동어 없이 의무 표현만 있어도 앞으로의 날짜가 있으면 할 일 ("다음 주 월요일 결석계 받기")

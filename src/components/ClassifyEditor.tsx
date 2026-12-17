@@ -131,7 +131,7 @@ function ItemEditor({
       <div className="row gap wrap">
         <label className="field">
           <span>종류</span>
-          <select value={item.kind} onChange={(e) => set({ kind: e.target.value as ItemKind })}>
+          <select value={item.kind} onChange={(e) => set({ kind: e.target.value as ItemKind, row_id: null })}>
             {KINDS.map((k) => (
               <option key={k} value={k}>
                 {KIND_LABEL[k]}
@@ -215,6 +215,8 @@ function ItemEditor({
 export function ClassifyEditor({ noteId, manual, onClose }: { noteId: number; manual: boolean; onClose: () => void }) {
   const { toast, bump } = useStore();
   const [note, setNote] = useState<Note | null>(null);
+  const [original, setOriginal] = useState<Plan | null>(null);
+  const [suggestion, setSuggestion] = useState<Plan | null>(null);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [roster, setRoster] = useState<Student[]>([]);
   const [duties, setDuties] = useState<Duty[]>([]);
@@ -229,10 +231,14 @@ export function ClassifyEditor({ noteId, manual, onClose }: { noteId: number; ma
         const [d, r, du, s] = await Promise.all([api.noteDetail(noteId), api.listStudents(null, null), api.listDuties(), api.getSettings()]);
         if (!alive) return;
         setNote(d.note);
+        setOriginal(d.plan);
         setRoster(r);
         setDuties(du.filter((x) => x.active));
         setDefRemind(s.remind_default);
-        if (d.plan.items.length === 0 && (d.plan.profile?.length ?? 0) === 0 && (d.plan.specials?.length ?? 0) === 0) {
+        if (d.review) {
+          setPlan(d.plan);
+          setSuggestion(d.review);
+        } else if (d.plan.items.length === 0 && (d.plan.profile?.length ?? 0) === 0 && (d.plan.specials?.length ?? 0) === 0) {
           const sug = await api.suggestPlan(noteId);
           if (!alive) return;
           setPlan({ ...sug, summary: d.plan.summary || sug.summary });
@@ -251,20 +257,25 @@ export function ClassifyEditor({ noteId, manual, onClose }: { noteId: number; ma
 
   const base = note?.created_at.slice(0, 10) ?? "";
   const loadRules = async () => {
-    if (plan && plan.items.length > 0 && !(await confirmDialog("지금 목록을 규칙 기반 제안으로 바꿀까요?", { okText: "바꾸기" }))) return;
+    if (plan && plan.items.length > 0 && !(await confirmDialog("규칙으로 다시 분류한 제안을 볼까요?", { okText: "바꾸기" }))) return;
     try {
       const sug = await api.suggestPlan(noteId);
-      setPlan((p) => ({ ...sug, summary: p?.summary || sug.summary }));
+      if (original?.items.length) setSuggestion(sug);
+      else setPlan(sug);
       setFromRules(true);
     } catch (e) {
       toast(errorText(e), "error");
     }
   };
   const save = async () => {
-    if (!plan) return;
+    if (!plan || !note || !original) return;
+    const removed = original.items.filter(old => !plan.items.some(it => it.kind === old.kind && it.row_id === old.row_id && it.text.trim()));
+    if (removed.length && !(await confirmDialog("기존 항목 " + removed.length + "개를 삭제하거나 다른 종류로 바꿉니다. 저장할까요?", { okText: "저장" }))) return;
+    if ((plan.profile ?? []).some(p => !original.profile?.some(o => o.student.student_id === p.student.student_id && o.field === p.field && o.value === p.value))
+        && !(await confirmDialog("선택한 학생과 명렬표 정보를 확인하셨나요? 저장하면 빈 칸을 채우고 전학 내용은 비고에 추가합니다.", { okText: "확인 후 저장" }))) return;
     setBusy(true);
     try {
-      await api.savePlan(noteId, plan);
+      await api.savePlan(noteId, plan, note.raw_text, original);
       toast("분류를 저장했습니다.");
       bump();
       onClose();
@@ -298,7 +309,29 @@ export function ClassifyEditor({ noteId, manual, onClose }: { noteId: number; ma
             <div className="raw-head">원문 · {fmtDateTime(note.created_at)}</div>
             <p className="raw-text"><TextLines text={note.raw_text} /></p>
           </div>
-          {fromRules && <p className="hint">AI 없이 규칙으로 찾은 제안을 채워 두었습니다. 확인하고 고친 뒤 저장하세요.</p>}
+          {suggestion && (
+            <section className="plan-profile">
+              <h4>{fromRules ? "규칙 제안" : "AI 제안"} · 선택한 내용만 추가됩니다</h4>
+              <p className="small">기존 항목은 아래에서 직접 수정할 수 있습니다. 저장하면 남은 제안은 닫힙니다.</p>
+              {suggestion.summary && <p>{suggestion.summary} <button disabled={suggestion.summary === plan.summary}
+                onClick={() => setPlan({ ...plan, summary: suggestion.summary })}>요약 사용</button></p>}
+              {(suggestion.profile ?? []).map((p,i) => {
+                const exists = plan.profile?.some(o => o.student.name === p.student.name && o.student.student_id === p.student.student_id && o.field === p.field && o.value === p.value);
+                return <p key={i}>{p.student.class_label} {p.student.name} · {PROFILE_LABEL[p.field]} · {p.value}{" "}
+                  <button disabled={exists} onClick={() => setPlan({...plan, profile:[...(plan.profile ?? []),p]})}>{exists ? "목록에 있음" : "명렬표에 추가"}</button></p>;
+              })}
+              {suggestion.items.map((it,i) => {
+                const exists = plan.items.some(o => o.kind === it.kind && o.text === it.text && o.date === it.date && o.area === it.area && o.duty_id === it.duty_id && o.students.map(s=>s.student_id ?? s.name).join() === it.students.map(s=>s.student_id ?? s.name).join());
+                return <p key={i}><b>{KIND_LABEL[it.kind]}</b> {it.date} {it.time} {it.text}{" "}
+                  <button disabled={exists} onClick={() => setPlan({...plan,items:[...plan.items,it]})}>{exists ? "목록에 있음" : "항목 추가"}</button></p>;
+              })}
+              {(suggestion.specials ?? []).map((sp,i) => <p key={i}>{sp.text}{" "}
+                <button disabled={plan.specials?.some(s=>s.text===sp.text && s.student.name===sp.student.name)}
+                  onClick={()=>setPlan({...plan,specials:[...(plan.specials ?? []),sp]})}>확인할 내용 추가</button></p>)}
+              {suggestion.guard_notes.map((g,i)=><p key={i} className="small muted">{g}</p>)}
+            </section>
+          )}
+          {fromRules && !suggestion && <p className="hint">AI 없이 규칙으로 찾은 제안을 채워 두었습니다. 확인하고 고친 뒤 저장하세요.</p>}
           {plan.guard_notes.length > 0 && (
             <details className="guard">
               <summary>안전 규칙이 AI 결과를 고친 내용 {plan.guard_notes.length}건</summary>
